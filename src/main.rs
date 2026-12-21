@@ -1081,6 +1081,11 @@ fn ref_gc(path: &str, names: &[Vec<u8>]) -> Vec<Vec<u64>> {
     );
     out
 }
+// CRAM fields to decode: FLAG, RNAME, POS, SEQ; MAPQ only for --bins and --reads, QUAL for --qual, QNAME for --ci
+fn cram_fields() -> u32 {
+    let on = |b: bool, f: u32| if b { f } else { 0 };
+    0x2 | 0x4 | 0x8 | 0x200 | on(BINS.load(Relaxed) || READS.get().is_some(), 0x10) | on(QUAL.get().is_some(), 0x400) | gc_fields() | on(CI.load(Relaxed), 0x1)
+}
 // --gc-curve: CRAM fields CIGAR, RNEXT, PNEXT, TLEN (decoded only when asked; without them TLEN reads 0)
 fn gc_fields() -> u32 {
     if GCON.load(Relaxed) {
@@ -1323,7 +1328,7 @@ fn read_seq(input: &str, reference: Option<&str>, thr: usize, tx: Tx, prx: mpsc:
                 && h::hts_set_opt(
                     fp,
                     h::hts_fmt_option_CRAM_OPT_REQUIRED_FIELDS,
-                    0x2 | 0x4 | 0x8 | 0x10 | 0x200 | if QUAL.get().is_some() { 0x400 } else { 0 } | gc_fields() | if CI.load(Relaxed) { 0x1 } else { 0 },
+                    cram_fields(),
                 ) != 0
             {
                 eprintln!("WARNING {f}: cram required fields not set");
@@ -1386,7 +1391,8 @@ fn read_seq(input: &str, reference: Option<&str>, thr: usize, tx: Tx, prx: mpsc:
 }
 // read checks of a CRAM from its index (.crai): slice starts (0-based) per reference, and the bounds of the unmapped
 // records from the headers of their containers (a container with placed slices counts only in the upper bound)
-fn crai_expect(input: &str, ntar: usize) -> (Vec<Vec<i64>>, u64, u64) {
+// and the containers with placed slices: (file offset, slices as (contig, start, end), 0-based)
+fn crai_expect(input: &str, ntar: usize) -> (Vec<Vec<i64>>, u64, u64, Vec<(i64, Vec<(i32, i64, i64)>)>) {
     use rust_htslib::htslib as h;
     let cs = |s: &str| std::ffi::CString::new(s).unwrap_or_else(|_| die(&format!("{s}: NUL in the name")));
     let c = input.trim_end_matches(".cram");
@@ -1410,6 +1416,7 @@ fn crai_expect(input: &str, ntar: usize) -> (Vec<Vec<i64>>, u64, u64) {
     }
     unsafe { h::bgzf_close(fp) };
     let (mut st, mut co) = (vec![Vec::new(); ntar], HashMap::<i64, (bool, bool)>::new()); // container: (unmapped, placed)
+    let mut pl = std::collections::BTreeMap::<i64, Vec<(i32, i64, i64)>>::new();
     for l in txt.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
         let v: Vec<i64> = std::str::from_utf8(l)
             .ok()
@@ -1422,6 +1429,7 @@ fn crai_expect(input: &str, ntar: usize) -> (Vec<Vec<i64>>, u64, u64) {
         } else {
             e.1 = true;
             st[v[0] as usize].push(v[1] - 1);
+            pl.entry(v[3]).or_default().push((v[0] as i32, v[1] - 1, v[1] - 1 + v[2]));
         }
     }
     st.iter_mut().for_each(|v| {
@@ -1445,8 +1453,100 @@ fn crai_expect(input: &str, ntar: usize) -> (Vec<Vec<i64>>, u64, u64) {
         (hi, lo) = (hi + n, if p { lo } else { lo + n });
     }
     unsafe { h::hts_close(fp) };
-    eprintln!("read checks: {f}, unmapped records expected {lo}..{hi}");
-    (st, lo, hi)
+    eprintln!("read checks: {f}, unmapped records expected {lo}..{hi}, containers with placed slices {}", pl.len());
+    (st, lo, hi, pl.into_iter().collect())
+}
+// one CRAM container read whole from its file offset (crai: offset and slices as contig, start, end): its records must number
+// what its header says, else Err (an input that ends early or a failed read); keeps in cb (pack format) the records that
+// overlap a region of rg (sorted, merged), primary or not, as the region iterator returns them; returns (records, kept, kept primary)
+fn read_container(
+    r: &mut rust_htslib::bam::IndexedReader,
+    rec: &mut rust_htslib::bam::Record,
+    c: &(i64, Vec<(i32, i64, i64)>),
+    rg: &[(u32, i64, i64)],
+    cb: &mut Vec<u8>,
+) -> Result<(u64, u64, u64), String> {
+    use rust_htslib::bam::Read;
+    use rust_htslib::htslib as hl;
+    #[repr(C)]
+    struct CramRange {
+        refid: i32,
+        start: i64,
+        end: i64,
+    } // htslib cram_range
+    cb.clear();
+    let (o, ls) = (c.0, &c.1);
+    let (t, a) = (ls[0].0, ls[0].1);
+    let (fp, hd) = (r.htsfile(), r.header().inner_ptr() as *mut hl::sam_hdr_t);
+    let fd = unsafe { (*fp).fp.cram };
+    if !matches!(unsafe { hl::cram_major_vers(fd) }, 2 | 3) {
+        die("-b reads CRAM 2 and 3 only");
+    }
+    // a range query frees the container that htslib holds (cram_seek keeps it), then go to the container itself (HTTP seeks are
+    // delayed until a read); the query position is the last base of the first slice, which no earlier container reaches as a rule
+    let mut q = CramRange { refid: t, start: ls[0].2, end: ls[0].2 };
+    if unsafe { hl::cram_set_option(fd, hl::hts_fmt_option_CRAM_OPT_RANGE, &mut q as *mut CramRange) } != 0 {
+        return Err("range seek failed".into());
+    }
+    if unsafe { hl::cram_seek(fd, o as _, hl::SEEK_SET as i32) } != 0 {
+        return Err("seek failed".into());
+    }
+    // container header without reading it: length (int32), contig, start, span, records (ITF8)
+    let mut b = [0u8; 24];
+    let k = unsafe { hl::hpeek(hl::cram_fd_get_fp(fd), b.as_mut_ptr() as *mut _, b.len()) };
+    if k < b.len() as isize {
+        return Err(format!("container header: {k} bytes"));
+    }
+    let mut i = 4usize;
+    let mut itf8 = || {
+        let (c, x) = (b[i] as u32, |j: usize| b[i + j] as u32);
+        let (n, v) = match c {
+            0..=0x7f => (1, c),
+            0x80..=0xbf => (2, (c & 0x3f) << 8 | x(1)),
+            0xc0..=0xdf => (3, (c & 0x1f) << 16 | x(1) << 8 | x(2)),
+            0xe0..=0xef => (4, (c & 0x0f) << 24 | x(1) << 16 | x(2) << 8 | x(3)),
+            _ => (5, (c & 0x0f) << 28 | x(1) << 20 | x(2) << 12 | x(3) << 4 | (x(4) & 0x0f)),
+        };
+        i += n;
+        v as i32
+    };
+    let (hr, hs, _, nrec) = (itf8(), itf8(), itf8(), itf8());
+    if hr != -2 && (hr != t || hs as i64 != a + 1) {
+        return Err(format!("container header at {o} gives {hr}:{hs}, the index {t}:{}", a + 1));
+    }
+    // decode only this container: range = its extent (the next containers stop the decoder once they start past it)
+    let one = ls.iter().all(|x| x.0 == t);
+    let mut q = if one {
+        CramRange { refid: t, start: a + 1, end: ls.iter().map(|x| x.2).max().unwrap() }
+    } else {
+        CramRange { refid: hl::HTS_IDX_START as i32, start: 0, end: 0 }
+    };
+    if unsafe { hl::cram_set_option(fd, hl::hts_fmt_option_CRAM_OPT_RANGE_NOSEEK, &mut q as *mut CramRange) } != 0 {
+        return Err("range set failed".into());
+    }
+    let (mut ka, mut kp) = (0u64, 0u64);
+    for got in 0..nrec {
+        let x = unsafe { hl::sam_read1(fp, hd, rec.inner_mut()) };
+        if x < 0 {
+            return Err(format!("{} after {got} of {nrec} records", if x == -1 { "input ended" } else { "htslib error" }));
+        }
+        let (t, p) = (rec.tid(), rec.pos());
+        if t < 0 {
+            continue;
+        }
+        let e = unsafe { hl::bam_endpos(rec.inner_mut()) };
+        let j = rg.partition_point(|g| (g.0 as i32, g.2) <= (t, p));
+        if !(j < rg.len() && rg[j].0 as i32 == t && rg[j].1 < e.max(p + 1)) {
+            continue;
+        }
+        ka += 1;
+        if rec.flags() & 0x900 != 0 {
+            continue;
+        } // secondary/supplementary
+        pack(cb, rec);
+        kp += 1;
+    }
+    Ok((nrec as u64, ka, kp))
 }
 // CRAM/BAM: shards (region, previous end on contig) read in parallel, each read once; needs the index
 // a stream that ends early gives no error, only fewer records: every CRAM slice of the index must return its first
@@ -1473,11 +1573,13 @@ fn read_hts(
             r.set_reference(f)
                 .unwrap_or_else(|e| die(&format!("reference {f}: {e}")));
         }
-        r.set_threads(t.max(1))
-            .unwrap_or_else(|e| die(&format!("threads: {e}")));
+        if t > 0 {
+            r.set_threads(t)
+                .unwrap_or_else(|e| die(&format!("threads: {e}")));
+        }
         if let Err(e) = r.set_cram_options(
             rust_htslib::htslib::hts_fmt_option_CRAM_OPT_REQUIRED_FIELDS,
-            0x2 | 0x4 | 0x8 | 0x10 | 0x200 | if QUAL.get().is_some() { 0x400 } else { 0 } | gc_fields() | if CI.load(Relaxed) { 0x1 } else { 0 },
+            cram_fields() | if bed.is_some() { 0x20 } else { 0 }, // -b: CIGAR, for the read end in the region test
         ) {
             eprintln!("WARNING cram required fields: {e}");
         }
@@ -1491,10 +1593,10 @@ fn read_hts(
     };
     let names: Vec<Vec<u8>> = h.header().target_names().iter().map(|n| n.to_vec()).collect();
     let fmt = unsafe { (*h.htsfile()).format.format };
-    let (sl, ulo, uhi) = if fmt == rust_htslib::htslib::htsExactFormat_cram {
+    let (sl, ulo, uhi, cont) = if fmt == rust_htslib::htslib::htsExactFormat_cram {
         crai_expect(input, names.len())
     } else {
-        (vec![Vec::new(); names.len()], 0, u64::MAX)
+        (vec![Vec::new(); names.len()], 0, u64::MAX, Vec::new())
     };
     // CRAM: count first the unmapped records that the index returns; some indexes return fewer than the containers
     // hold (an SGDP CRAM: 9,496 of 10,469,496), then the whole file is read start to end instead
@@ -1542,30 +1644,46 @@ fn read_hts(
             })
             .collect(),
     };
-    let mut sh: Vec<Option<(u32, i64, i64, i64)>> = rg
-        .iter()
-        .enumerate()
-        .map(|(i, &(t, a, e))| {
-            Some((
-                t,
-                a,
-                e,
-                if i > 0 && rg[i - 1].0 == t {
-                    rg[i - 1].2
-                } else {
-                    i64::MIN
-                },
-            ))
-        })
-        .collect();
+    // shards: runs of consecutive regions (with -b, 4 per reader) or 10 Mb windows, each read by one multi-region
+    // iterator (every container once, in file order), and the unmapped records
+    let nr = (thr / 2).max(1).min(rg.len() + 1);
+    let ng = if bed.is_some() { (nr * 4).min(rg.len()) } else { rg.len() };
+    let mut sh: Vec<Option<(usize, usize)>> = (0..ng).map(|g| Some((g * rg.len() / ng, (g + 1) * rg.len() / ng))).collect();
     sh.push(None); // unmapped
-    let nr = (thr / 2).max(1).min(sh.len());
     eprintln!(
-        "shards {} ({}) + unmapped, readers {nr}, htslib threads each {}",
+        "regions {} ({}) in {} shards + unmapped, readers {nr}, htslib threads each {}",
+        rg.len(),
+        if bed.is_some() { "bed" } else { "10 Mb windows" },
         sh.len() - 1,
-        if bed.is_some() { "bed regions" } else { "10 Mb windows" },
         (thr / nr).max(1)
     );
+    // -b on a CRAM: every container with a slice that touches a region is read whole by one shard (the shard of the first
+    // region it touches), and its records must number what the container header says; records outside the regions are dropped
+    let whole = bed.is_some() && fmt == rust_htslib::htslib::htsExactFormat_cram;
+    let mut csh: Vec<Vec<usize>> = vec![Vec::new(); sh.len()]; // per shard: containers (index in cont)
+    if whole {
+        for (ic, (_, ls)) in cont.iter().enumerate() {
+            let j = ls
+                .iter()
+                .filter_map(|&(t, a, e)| {
+                    let j = rg.partition_point(|r| (r.0 as i32, r.2) <= (t, a));
+                    (j < rg.len() && rg[j].0 as i32 == t && rg[j].1 < e).then_some(j)
+                })
+                .min();
+            if let Some(j) = j {
+                let g = sh.iter().position(|x| matches!(*x, Some((lo, hi)) if lo <= j && j < hi)).unwrap();
+                csh[g].push(ic);
+            }
+        }
+        eprintln!(
+            "containers with placed slices {}, touching the regions {} (per shard {})",
+            cont.len(),
+            csh.iter().map(|v| v.len()).sum::<usize>(),
+            csh.iter().map(|v| v.len().to_string()).collect::<Vec<_>>().join(" ")
+        );
+    }
+    let ht = if whole { 0 } else { (thr / nr).max(1) }; // -b on a CRAM: no htslib threads, whose read-ahead past a container is wasted
+    eprintln!("htslib threads per reader {ht}");
     let (next, ci, nrec, prx) = (
         AtomicUsize::new(0),
         AtomicU64::new(0),
@@ -1573,14 +1691,16 @@ fn read_hts(
         Mutex::new(prx),
     );
     let (nall, nunm) = (AtomicU64::new(0), AtomicU64::new(0)); // records of any flag, each once; unmapped shard
+    let nm = |t: i32, p: i64| format!("{}:{p}", String::from_utf8_lossy(&names[t as usize]));
     let wn = |i: usize| match sh[i] {
-        Some((t, a, e, _)) => format!("{}:{a}-{e}", String::from_utf8_lossy(&names[t as usize])),
+        Some((lo, hi)) => format!("{}-{} ({} regions)", nm(rg[lo].0 as i32, rg[lo].1), nm(rg[hi - 1].0 as i32, rg[hi - 1].2), hi - lo),
         None => "unmapped".into(),
     };
     std::thread::scope(|sc| {
         for _ in 0..nr {
             sc.spawn(|| {
-                let mut r = open(thr / nr);
+                use rust_htslib::htslib as hl;
+                let mut r = open(ht);
                 let mut rec = bam::Record::new();
                 let (mut n, mut na) = (0u64, 0u64);
                 let newbuf = || {
@@ -1596,63 +1716,160 @@ fn read_hts(
                     if i >= sh.len() {
                         break;
                     }
-                    let (t, a, e, pe) = match sh[i] {
-                        Some((t, a, e, pe)) => (t as i32, a, e, pe),
-                        None => (-1, i64::MIN, i64::MIN, i64::MIN),
-                    };
-                    // CRAM slices that the index places in this shard: each must return its first record
-                    let s: &[i64] = if t >= 0 {
-                        let v = &sl[t as usize];
-                        &v[v.partition_point(|&x| x < a)..v.partition_point(|&x| x < e)]
-                    } else {
-                        &[]
-                    };
-                    let (mut hit, mut ns) = (vec![false; s.len()], 0u64);
-                    for k in 1..=6 {
-                        // a failed fetch reads no record: reopen and retry (remote files)
-                        let x = match sh[i] {
-                            Some((t, a, e, _)) => r.fetch((t as i32, a, e)),
-                            None => r.fetch(bam::FetchDefinition::Unmapped),
-                        };
-                        let Err(x) = x else { break };
-                        if k == 6 {
-                            die(&format!("fetch {}: {x}", wn(i)));
+                    let (lo, hi) = sh[i].unwrap_or((0, 0));
+                    let rs = &rg[lo..hi];
+                    if whole && !rs.is_empty() {
+                        let (mut cb, mut nd, mut nk, mut ret) = (Vec::new(), 0u64, 0u64, 0u32);
+                        for &ic in &csh[i] {
+                            let (o, mut k) = (cont[ic].0, 0u32);
+                            let (d, ka, kp) = loop {
+                                match read_container(&mut r, &mut rec, &cont[ic], &rg, &mut cb) {
+                                    Ok(x) => break x,
+                                    Err(x) => {
+                                        (k, ret) = (k + 1, ret + 1);
+                                        if k > 5 {
+                                            die(&format!("{} {input}: container at byte {o}: {x}", wn(i)));
+                                        }
+                                        eprintln!("WARNING {}: container at byte {o}: {x}; retry {k} of 5 in {} s", wn(i), 10 * k);
+                                        std::thread::sleep(std::time::Duration::from_secs(10 * k as u64));
+                                        r = open(ht);
+                                    }
+                                }
+                            };
+                            (nd, nk, na, n) = (nd + d, nk + ka, na + ka, n + kp);
+                            if cb.len() > 1 {
+                                buf.extend_from_slice(&cb[if buf.is_empty() { 0 } else { 1 }..]);
+                            }
+                            if buf.len() >= chunk() {
+                                let mut b = newbuf();
+                                b.clear();
+                                tx.send((ci.fetch_add(1, Relaxed), std::mem::replace(&mut buf, b))).unwrap();
+                            }
                         }
-                        eprintln!("WARNING fetch {}: {x}; retry {k} of 5 in {} s", wn(i), 10 * k);
-                        std::thread::sleep(std::time::Duration::from_secs(10 * k));
-                        r = open(thr / nr);
+                        eprintln!("{}: containers {}, records {nd} (= their headers), in the regions {nk}, retries {ret}", wn(i), csh[i].len());
+                        continue;
                     }
-                    while let Some(x) = r.read(&mut rec) {
-                        x.unwrap_or_else(|e| die(&format!("read {input}: {e}")));
-                        let (fl, p) = (rec.flags(), rec.pos());
-                        if let Ok(j) = s.binary_search(&p) {
-                            hit[j] = true;
+                    // first contig and start of the shard, end of the region before it: a read that starts before both was read there
+                    let (t0, a, pe) = match rs.first() {
+                        Some(&(t, a, _)) => (t as i32, a, if lo > 0 && rg[lo - 1].0 == t { rg[lo - 1].2 } else { i64::MIN }),
+                        None => (-1, i64::MIN, i64::MIN),
+                    };
+                    // CRAM slices that the index places in the regions: each must return its first record
+                    let s: Vec<(i32, i64)> = rs
+                        .iter()
+                        .flat_map(|&(t, a, e)| {
+                            let v = &sl[t as usize];
+                            v[v.partition_point(|&x| x < a)..v.partition_point(|&x| x < e)].iter().map(move |&x| (t as i32, x))
+                        })
+                        .collect();
+                    // a failed read (remote files end early): reopen and go on from the last record used, at most 5 retries
+                    // in a row without new records; the regions restart at that record, earlier records and those already used there are skipped
+                    let (mut hit, mut jn, mut ns, mut seen, mut last, mut at, mut k) = (vec![false; s.len()], 0usize, 0u64, 0u64, (i32::MIN, i64::MIN), 0u64, 0u32);
+                    loop {
+                        let mut it: *mut hl::hts_itr_t = std::ptr::null_mut();
+                        let seen0 = seen;
+                        let err = (|| {
+                            if rs.is_empty() {
+                                if let Err(x) = r.fetch(bam::FetchDefinition::Unmapped) {
+                                    return Some(x.to_string());
+                                }
+                            } else {
+                                let reg: Vec<std::ffi::CString> = rs
+                                    .iter()
+                                    .filter(|&&(t, _, e)| (t as i32, e) > last)
+                                    .map(|&(t, a, e)| {
+                                        let a = if t as i32 == last.0 { a.max(last.1) } else { a };
+                                        std::ffi::CString::new(format!("{{{}}}:{}-{e}", String::from_utf8_lossy(&names[t as usize]), a + 1)).unwrap()
+                                    })
+                                    .collect();
+                                if reg.is_empty() {
+                                    return hit.iter().position(|&x| !x).map(|j| format!("no record at {}, where the CRAM index places a slice", nm(s[j].0, s[j].1 + 1)));
+                                }
+                                let mut p: Vec<*mut std::ffi::c_char> = reg.iter().map(|c| c.as_ptr() as *mut _).collect();
+                                it = unsafe { hl::sam_itr_regarray(r.index().inner_ptr(), r.header().inner_ptr() as *mut _, p.as_mut_ptr(), p.len() as u32) };
+                                if it.is_null() {
+                                    return Some("cannot build the region iterator".into());
+                                }
+                            }
+                            let (mut skip, mut skat, mut prev) = (if rs.is_empty() { seen } else { 0 }, at, (i32::MIN, i64::MIN));
+                            loop {
+                                let x = if it.is_null() {
+                                    match r.read(&mut rec) {
+                                        None => -1,
+                                        Some(Ok(())) => 0,
+                                        Some(Err(x)) => return Some(x.to_string()),
+                                    }
+                                } else {
+                                    unsafe { hl::hts_itr_multi_next(r.htsfile(), it, rec.inner_mut() as *mut hl::bam1_t as *mut _) }
+                                };
+                                if x == -1 {
+                                    break;
+                                }
+                                if x < -1 {
+                                    return Some(format!("htslib error {x}"));
+                                }
+                                if skip > 0 {
+                                    skip -= 1;
+                                    continue;
+                                }
+                                let (fl, t, p) = (rec.flags(), rec.tid(), rec.pos());
+                                if !rs.is_empty() {
+                                    if (t, p) < prev {
+                                        die(&format!("{} {input}: record at {} after {}: the region iterator is not in position order", wn(i), nm(t, p + 1), nm(prev.0, prev.1 + 1)));
+                                    }
+                                    prev = (t, p);
+                                    if (t, p) < last {
+                                        continue;
+                                    }
+                                    if (t, p) == last && skat > 0 {
+                                        skat -= 1;
+                                        continue;
+                                    }
+                                }
+                                // a slice start passed without its record: a container was lost (cut response), stop before using this record
+                                while jn < s.len() && s[jn] <= (t, p) {
+                                    if s[jn] < (t, p) && !hit[jn] {
+                                        return Some(format!("no record at {}, where the CRAM index places a slice: a container was skipped", nm(s[jn].0, s[jn].1 + 1)));
+                                    }
+                                    hit[jn] = true;
+                                    jn += 1;
+                                }
+                                if (t, p) == last { at += 1 } else { (last, at) = ((t, p), 1) }
+                                seen += 1;
+                                if t == t0 && p < a && p < pe {
+                                    continue;
+                                } // seen in the previous shard
+                                ns += 1;
+                                if fl & 0x900 != 0 {
+                                    continue;
+                                } // secondary/supplementary
+                                pack(&mut buf, &rec);
+                                n += 1;
+                                if buf.len() >= chunk() {
+                                    let mut b = newbuf();
+                                    b.clear();
+                                    tx.send((ci.fetch_add(1, Relaxed), std::mem::replace(&mut buf, b)))
+                                        .unwrap();
+                                }
+                            }
+                            hit.iter().position(|&x| !x).map(|j| {
+                                format!("no record at {}, where the CRAM index places a slice: the input ended early", nm(s[j].0, s[j].1 + 1))
+                            })
+                        })();
+                        if !it.is_null() {
+                            unsafe { hl::hts_itr_destroy(it) };
                         }
-                        if t >= 0 && p < a && p < pe {
-                            continue;
-                        } // seen in the previous shard
-                        ns += 1;
-                        if fl & 0x900 != 0 {
-                            continue;
-                        } // secondary/supplementary
-                        pack(&mut buf, &rec);
-                        n += 1;
-                        if buf.len() >= chunk() {
-                            let mut b = newbuf();
-                            b.clear();
-                            tx.send((ci.fetch_add(1, Relaxed), std::mem::replace(&mut buf, b)))
-                                .unwrap();
+                        let Some(x) = err else { break };
+                        k = if seen > seen0 { 1 } else { k + 1 };
+                        if k > 5 {
+                            die(&format!("{} {input}: {x}", wn(i)));
                         }
-                    }
-                    if let Some(j) = hit.iter().position(|&x| !x) {
-                        die(&format!(
-                            "{}: no record at {}, where the CRAM index places a slice: the input ended early, rerun",
-                            wn(i),
-                            s[j] + 1
-                        ));
+                        eprintln!("WARNING {}: {x}; {seen} records used, retry {k} of 5 without new records in {} s", wn(i), 10 * k);
+                        std::thread::sleep(std::time::Duration::from_secs(10 * k as u64));
+                        r = open(ht);
                     }
                     na += ns;
-                    if t < 0 {
+                    if rs.is_empty() {
                         nunm.fetch_add(ns, Relaxed);
                     }
                 }
